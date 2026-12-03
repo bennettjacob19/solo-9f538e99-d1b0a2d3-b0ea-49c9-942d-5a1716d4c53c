@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230969da'/%3E%3Cpath d='M9 21l5-6 4 3 5-8' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <title>工件缺陷模型训练台</title>
 <style>
   :root { --bd: #d0d7de; --bg: #f6f8fa; --accent: #0969da; --danger: #cf222e; }
@@ -18,7 +19,7 @@
   input[type=number], input[type=text] {
     width: 100%; padding: 6px 8px; border: 1px solid var(--bd); border-radius: 6px; }
   button { padding: 7px 14px; border: 1px solid var(--bd); border-radius: 6px;
-           background: #f6f8fa; cursor: pointer; margin-right: 8px; }
+           background: #f6f8fa; cursor: pointer; margin-right: 8px; white-space: nowrap; }
   button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
   button:disabled { opacity: .55; cursor: not-allowed; }
   .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; font-size: 13px; }
@@ -34,6 +35,8 @@
   .msg { font-size: 13px; padding: 8px 10px; border-radius: 6px; background: var(--bg);
          border: 1px solid var(--bd); min-height: 20px; white-space: pre-wrap; }
   .msg.empty { background: #fff8c5; border-color: #d4a72c; }
+  .msg.error { background: #ffebe9; border-color: var(--danger); color: #820712; }
+  .msg.drain { background: #ddf4ff; border-color: var(--accent); color: #0a3069; }
   .row { display: flex; gap: 8px; align-items: center; }
   .row > div { flex: 1; }
   .hint { font-size: 12px; color: #57606a; margin-top: 6px; }
@@ -42,6 +45,15 @@
   .pill.running { background: #ddf4ff; border-color: var(--accent); color: var(--accent); }
   .pill.empty { background: #fff8c5; border-color: #d4a72c; }
   .pill.finished { background: #dafbe1; border-color: #1a7f37; color: #1a7f37; }
+  .pill.failed { background: #ffebe9; border-color: var(--danger); color: var(--danger); }
+  .errpanel { margin: 10px 0; padding: 10px 12px; border-radius: 6px;
+              background: #ffebe9; border: 1px solid var(--danger); color: #820712; }
+  .errpanel h3 { margin: 0 0 6px; font-size: 13px; }
+  .errpanel ul { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
+  .errpanel code { font-family: ui-monospace, monospace; background: #ffd7d5;
+                   padding: 1px 5px; border-radius: 4px; }
+  .errpanel .hint { color: #820712; margin-bottom: 0; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -57,14 +69,24 @@
       <div><label>单批训练延迟（秒）</label><input id="trainDelay" type="number" min="0" step="0.05" value="0.2"></div>
     </div>
     <div class="row" style="margin-top:8px">
-      <div style="flex:2"><label>批量输入样本编号（逗号分隔）</label>
+      <div style="flex:2; min-width:0"><label>批量输入样本编号（逗号分隔）</label>
         <input id="idInput" type="text" placeholder="例如 3,11,27"></div>
-      <div style="flex:0; align-self:end">
+      <div style="flex:0 0 auto; align-self:flex-end; display:flex">
         <button id="markBtn">标记剔除</button>
-        <button id="unmarkBtn">取消标记</button>
+        <button id="unmarkBtn" style="margin-right:0">取消标记</button>
       </div>
     </div>
-    <p class="hint">规则：训练进行中标记的样本本轮仍按开轮名单训练，下一轮才剔除；空名单时启动会暂停并提示。</p>
+    <p class="hint">规则：训练进行中标记的样本本轮仍按开轮名单训练，下一轮才剔除；空名单时启动会暂停并提示。
+      分片缺失或解析报错时本轮立即失败、已做更新全部回滚，指出文件名与原因；修好文件后无需重启即可重开。</p>
+
+    <div id="drainBanner" class="msg drain" hidden></div>
+    <div id="errorPanel" class="errpanel" hidden>
+      <h3>分片读取/解析失败（本轮已作废并回滚）</h3>
+      <ul id="shardErrorList"></ul>
+      <p class="hint">请按上面的文件与原因修复（或放回）CSV；随后直接点击“启动新一轮训练”，名单按重开时的剔除标记确定。</p>
+    </div>
+    <div id="actionError" class="msg error" hidden></div>
+
     <h2 style="margin-top:16px">消息</h2>
     <div id="message" class="msg"></div>
   </div>
@@ -75,11 +97,12 @@
       <dt>轮次</dt><dd id="roundNo">—</dd>
       <dt>本轮名单数</dt><dd id="rosterSize">—</dd>
       <dt>实训样本编号</dt><dd><div id="trainedIds" class="ids">—</div></dd>
-      <dt>本轮更新步数</dt><dd id="roundSteps">—</dd>
-      <dt>累计更新步数</dt><dd id="cumSteps">—</dd>
+      <dt>本轮更新步数（失败轮已作废）</dt><dd id="roundSteps">—</dd>
+      <dt>累计更新步数（已回滚到上次成功）</dt><dd id="cumSteps">—</dd>
       <dt>首轮等待（换轮到首批就绪 ms）</dt><dd id="waitMs">—</dd>
       <dt>实际读文件次数</dt><dd id="fileReads">—</dd>
       <dt>最近一批 loss / acc</dt><dd id="lossAcc">—</dd>
+      <dt>失败回滚</dt><dd id="rollbackFlag">—</dd>
       <dt>已剔除标记</dt><dd><div id="markedIds" class="ids">—</div></dd>
       <dt>分类器权重 w / b</dt><dd id="weights" class="ids">—</dd>
     </dl>
@@ -93,11 +116,23 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+function escapeHtml(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[ch]));
+}
 async function api(path, opts) {
   const res = await fetch(path, opts);
   if (!res.ok) {
-    const detail = (await res.json().catch(() => ({}))).detail || res.status;
-    throw new Error(detail);
+    let detail = res.status;
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === "string" ? body.detail
+             : (body.detail && body.detail.message) || JSON.stringify(body.detail);
+    } catch (_) { /* keep status */ }
+    const err = new Error(detail || ("HTTP " + res.status));
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -108,11 +143,26 @@ function post(path, body) {
 function parseIds() {
   return $("idInput").value.split(/[,\s]+/).filter(Boolean).map(Number);
 }
+function showActionError(msg) {
+  const box = $("actionError");
+  box.textContent = msg;
+  box.hidden = false;
+}
+const PILL_LABELS = {
+  idle: "未开始", reading: "读取中", training: "训练中",
+  finished: "已完成", empty: "名单为空", failed: "失败"
+};
 async function render() {
   const s = await api("/api/state");
   const r = s.round;
-  $("statusPill").textContent = r.status === "idle" ? "未开始" : r.status;
-  $("statusPill").className = "pill " + (s.running ? "running" : r.status);
+  const pill = $("statusPill");
+  if (r.draining) {
+    pill.textContent = "失败 · 正在收尾";
+    pill.className = "pill failed";
+  } else {
+    pill.textContent = PILL_LABELS[r.status] || r.status;
+    pill.className = "pill " + (s.running ? "running" : r.status);
+  }
   $("startBtn").disabled = s.running;
   $("resetBtn").disabled = s.running;
   $("batchSize").value = s.config.batch_size;
@@ -127,13 +177,45 @@ async function render() {
   $("fileReads").textContent = r.file_reads;
   $("lossAcc").textContent = r.last_loss === null ? "—"
       : r.last_loss + " / " + r.last_accuracy;
+  $("rollbackFlag").textContent = r.rolled_back
+      ? "已回滚：权重/偏置/累计步数恢复为上次成功值（" + r.cumulative_update_steps + " 步）"
+      : "—";
   $("markedIds").textContent = s.marked_ids.length ? s.marked_ids.join(", ") : "（无）";
   $("weights").textContent =
       "[" + s.classifier.weights.map(v => v.toFixed(4)).join(", ") +
       "]  b=" + s.classifier.bias.toFixed(4);
   const msg = $("message");
   msg.textContent = r.message || "";
-  msg.className = "msg" + (r.status === "empty" ? " empty" : "");
+  msg.className = "msg" + (r.status === "empty" ? " empty"
+      : r.status === "failed" ? " error" : "");
+
+  // Drain banner: old reads/computations are still being cancelled/awaited.
+  const drain = $("drainBanner");
+  if (r.draining) {
+    drain.hidden = false;
+    drain.textContent = "上一轮分片出错，正在收尾旧的读取/计算任务并回滚权重，请稍候……"
+      + "收尾完成后“启动新一轮训练”会自动可用。";
+  } else {
+    drain.hidden = true;
+  }
+
+  // Structured per-shard errors: file + reason, as soon as the failing reader
+  // reports (the other reader may still be in flight).
+  const errs = r.shard_errors || [];
+  const panel = $("errorPanel");
+  if (errs.length) {
+    panel.hidden = false;
+    $("shardErrorList").innerHTML = errs.map((e) =>
+      "<li>分片 <code>" + escapeHtml(e.file) + "</code>：" + escapeHtml(e.reason) + "</li>"
+    ).join("");
+  } else {
+    panel.hidden = true;
+    $("shardErrorList").innerHTML = "";
+  }
+  // A fresh round clears the transient action error.
+  if (r.status === "reading" || r.status === "training") {
+    $("actionError").hidden = true;
+  }
 
   const chips = $("chips");
   chips.innerHTML = "";
@@ -143,23 +225,31 @@ async function render() {
     el.textContent = id;
     el.onclick = async () => {
       try { await post(s.marked_ids.includes(id) ? "/api/unmark" : "/api/mark", {ids: [id]}); render(); }
-      catch (e) { alert(e.message); }
+      catch (e) { showActionError(e.message); }
     };
     chips.appendChild(el);
   }
 }
 $("startBtn").onclick = async () => {
-  try { await post("/api/train/start"); } catch (e) { alert(e.message); }
+  $("actionError").hidden = true;
+  try {
+    await post("/api/train/start");
+  } catch (e) {
+    showActionError(e.message);
+  }
   render();
 };
 $("resetBtn").onclick = async () => {
-  try { await post("/api/reset"); render(); } catch (e) { alert(e.message); }
+  try { await post("/api/reset"); $("actionError").hidden = true; render(); }
+  catch (e) { showActionError(e.message); }
 };
 $("markBtn").onclick = async () => {
-  try { await post("/api/mark", {ids: parseIds()}); render(); } catch (e) { alert(e.message); }
+  try { await post("/api/mark", {ids: parseIds()}); render(); }
+  catch (e) { showActionError(e.message); }
 };
 $("unmarkBtn").onclick = async () => {
-  try { await post("/api/unmark", {ids: parseIds()}); render(); } catch (e) { alert(e.message); }
+  try { await post("/api/unmark", {ids: parseIds()}); render(); }
+  catch (e) { showActionError(e.message); }
 };
 for (const id of ["batchSize", "readDelay", "trainDelay"]) {
   $(id).onchange = async () => {
@@ -170,12 +260,12 @@ for (const id of ["batchSize", "readDelay", "trainDelay"]) {
           batch_size: Number($("batchSize").value),
           read_delay: Number($("readDelay").value),
           train_delay: Number($("trainDelay").value)})});
-    } catch (e) { alert(e.message); }
+    } catch (e) { showActionError(e.message); }
     render();
   };
 }
-render();
-setInterval(render, 500);
+render().catch((e) => showActionError("状态刷新失败：" + e.message));
+setInterval(() => { render().catch((e) => showActionError("状态刷新失败：" + e.message)); }, 500);
 </script>
 </body>
 </html>

@@ -6,4 +6,9 @@ services:
       - "8000:8000"
     environment:
       SAMPLE_DATA_DIR: /app/data
+    # Bind-mount the shard directory so the failure-recovery demo can move a
+    # CSV away / put it back on the host and have the running container see
+    # the change immediately (no image rebuild or restart needed).
+    volumes:
+      - ./data:/app/data
     restart: unless-stopped
